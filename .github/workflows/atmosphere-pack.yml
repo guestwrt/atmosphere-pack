@@ -1,0 +1,192 @@
+name: atmosphere-pack
+
+# hekate（汉化） + Atmosphère+ 自动匹配最新版本，产出「覆盖升级包」
+# 覆盖升级 = 解压覆盖到已有 SD 卡，所以用户自己维护的文件（启动项 ini、配置模板、图标、自制程序）一律不进包。
+# 版本配对的主键是 HOS 版本，不是各自的版本号。
+# 自己用：默认只出 1 个包（sc + hbmenu）。sphaira 或繁体/英文包需要时手动 Run workflow 指定。
+
+on:
+  schedule:
+    # 北京时间（UTC+8）每天 2 次：04:25 与 13:26
+    - cron: '25 20 * * *'   # UTC 20:25 = 次日 04:25 CST
+    - cron: '26 5 * * *'    # UTC 05:26 = 13:26 CST
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 'hekate 变体，逗号分隔：sc（简体中文，默认）/ tc / en'
+        type: string
+        default: 'sc'
+      flavours:
+        description: '自制菜单：hbmenu（默认）或 sphaira；要两个都出就填 hbmenu,sphaira'
+        type: string
+        default: 'hbmenu'
+      modes:
+        description: '包类型，逗号分隔：overlay（覆盖升级）/ full（首装包）'
+        type: string
+        default: 'overlay,full'
+      force:
+        description: '同名 Release 已存在也重建'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atmosphere-pack
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  # ------------------------------------------------- 1. 解析配对 + 生成对应表
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      found: ${{ steps.plan.outputs.found }}
+      count: ${{ steps.plan.outputs.count }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: 解析最新匹配版本
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          python scripts/pack.py resolve \
+            --variants "${{ inputs.variants || 'sc' }}" \
+            --flavours "${{ inputs.flavours || 'hbmenu' }}" \
+            --modes "${{ inputs.modes || 'overlay,full' }}" \
+            --out plan.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: 生成版本对应表（hekate ↔ HOS ↔ Atmosphère）
+        if: steps.plan.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python scripts/pack.py compat --out compat.json --md COMPAT.md
+          cat COMPAT.md
+
+      - uses: actions/upload-artifact@v6
+        if: steps.plan.outputs.found == 'true'
+        with:
+          name: plan
+          path: |
+            plan.json
+            COMPAT.md
+            compat.json
+          retention-days: 1
+
+  # --------------------------------- 2. 只构建「预检后缺失」的组合，各自发布
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.found == 'true' && needs.resolve.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.jobs) }}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      FLAVOUR: ${{ matrix.flavour }}
+      MODE: ${{ matrix.mode }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: plan
+
+      - name: 下载上游资产
+        run: |
+          set -euo pipefail
+          # 资产名可能含 '+'、可能没有 .zip 扩展名：手拼 releases/download 链接会 404，必须走 gh/资产 API
+          python scripts/pack.py fetch \
+            --plan plan.json --variant "$VARIANT" --flavour "$FLAVOUR" --dir dl
+          ls -l dl
+
+      - name: 校验 sha256
+        run: |
+          set -euo pipefail
+          python scripts/pack.py checksum \
+            --plan plan.json --variant "$VARIANT" --flavour "$FLAVOUR" --dir dl
+
+      - name: 合并 + 自检 + 打包
+        id: pack
+        run: |
+          set -euo pipefail
+          python scripts/pack.py build \
+            --plan plan.json --variant "$VARIANT" --flavour "$FLAVOUR" --mode "$MODE" \
+            --dl dl --dist dist \
+            --github-output "$GITHUB_OUTPUT"
+          cat dist/notes.md
+
+      - name: 发布 Release
+        env:
+          TAG: ${{ steps.pack.outputs.tag }}
+          TITLE: ${{ steps.pack.outputs.title }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，跳过"
+            exit 0
+          fi
+
+          LATEST="--latest=false"
+          if [ "$MODE" = "overlay" ] && [ "$VARIANT" = "sc" ] && [ "$FLAVOUR" = "hbmenu" ]; then
+            LATEST="--latest"
+          fi
+
+          gh release create "$TAG" "dist/$ZIP" dist/SHA256SUMS COMPAT.md compat.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TITLE" \
+            --notes-file dist/notes.md \
+            $LATEST
+
+      - name: 保留产物（排查用）
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pack-${{ matrix.variant }}-${{ matrix.flavour }}-${{ matrix.mode }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # --------------------------------------- 3. 清理：每个系列只留最新一个 release
+  prune:
+    needs: [resolve, build]
+    if: always() && needs.resolve.outputs.found == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: 删除旧 release 与 tag
+        run: |
+          set -euo pipefail
+          # series：每个 variant-flavour-mode 各留 1 个 → 默认配置下 = 升级包 1 个 + 首装包 1 个
+          # 想全仓库只留 1 个，把 --group-by series 换成 --group-by all
+          python scripts/pack.py prune --keep 1 --group-by series --apply

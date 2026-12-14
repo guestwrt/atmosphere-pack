@@ -1,0 +1,22 @@
+# 本地试跑产物（pack.py resolve/fetch/build 的输出）
+dist/
+dl/
+plan.json
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# 临时文件
+*.bak
+*.log
