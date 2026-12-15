@@ -150,6 +150,13 @@ jobs:
             exit 0
           fi
 
+          # FORCE=true 时「重建」：先删除同名 release 和 tag。
+          # 否则 gh release create 会因同名 release/tag 已存在而失败。
+          if [ "$FORCE" = "true" ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，删除后重建"
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+
           LATEST="--latest=false"
           if [ "$MODE" = "overlay" ] && [ "$VARIANT" = "sc" ] && [ "$FLAVOUR" = "hbmenu" ]; then
             LATEST="--latest"
