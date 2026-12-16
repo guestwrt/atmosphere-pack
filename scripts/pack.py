@@ -36,6 +36,9 @@ HEKATE_REPO = "CTCaer/hekate"
 HEKATE_I18N_REPO = "easyworld/hekate"
 ATMO_REPO = "borntohonk/Atmosphere"
 
+# 只出简体中文：hekate/Nyx 一律用 easyworld 的汉化包，拿不到就整轮跳过（不拿英文包顶替）
+VARIANT = "sc"
+
 # 附带 payload 工具：resolve 时各取上游最新稳定 Release，随包发布到 bootloader/payloads/。
 #   name    卡上的目标文件名（bootloader/payloads/<name>）
 #   assets  资产名匹配式（小写比较），按顺序取第一个命中的
@@ -88,27 +91,51 @@ MOVE_ONLY = [
     "hekate_ctcaer_*.bin",
 ]
 
-# 覆盖升级包（overlay）：凡是"卡上应该由用户自己维护"的文件一律不进包，
-# 否则覆盖升级会把人家的启动项配置、配置模板、图标、自制程序冲掉。
-UPGRADE_SKIP = MOVE_ONLY + [
+# 两种模式都不进包的文件：Nyx 的默认 payload 图标，留给用户自己放（首装包也不要）。
+ALWAYS_SKIP = [
+    "bootloader/res/icon_payload.bmp",
+]
+
+# 覆盖升级包（overlay）：凡是"卡上应该由用户自己维护"的**目录**整棵不进包，
+# 连目录条目本身都不写：解压这些目录没有意义（包里它们本来只剩空壳），
+# 而写目录条目等于告诉用户"这个目录由包管理"，覆盖升级不该这么做。
+# atmosphere/ 下只更新根上的核心二进制（package3 / stratosphere.romfs / hbl.nsp / reboot_payload.bin）。
+# switch/ 对两种菜单一律不进包（sphaira 也不留 switch/hbmenu.nro）。
+UPGRADE_SKIP_DIRS = [
+    "switch",
+    "bootloader/ini",
+    "bootloader/res",
+    "atmosphere/config",
+    "atmosphere/config_templates",
+    "atmosphere/flags",
+    "atmosphere/fatal_errors",
+    "atmosphere/kip_patches",
+    "atmosphere/hbl_html",
+]
+
+# 覆盖升级包（overlay）：文件级白名单——卡上已有的自制程序不覆盖
+UPGRADE_SKIP = MOVE_ONLY + ALWAYS_SKIP + [
     # 说明文件不往卡上写
     "VERSIONS.txt",
     "COMPAT.md",
     # 用户自己的启动项配置
     "bootloader/hekate_ipl.ini",
-    # 用户自己换的图标
-    "bootloader/res/icon_payload.bmp",
-    "bootloader/res/icon_switch.bmp",
     # 卡上已有的自制程序
     "switch/daybreak.nro",
     "switch/haze.nro",
     "switch/reboot_to_payload.nro",
-    # 用户自己的配置（模板目录与生效配置都不碰）
-    "atmosphere/config_templates",
-    "atmosphere/config_templates/*",
-    "atmosphere/config/*.ini",
+    # 用户自己的配置（根目录那份）
     "exosphere.ini",
 ]
+
+
+def overlay_skip(flavour: str) -> list:
+    """覆盖升级包的完整 skip 规则：文件级白名单 + 整目录排除。
+
+    目录规则里 fnmatch 的 * 会跨 '/' 匹配，所以 "atmosphere/hbl_html/*" 能一路盖到
+    "atmosphere/hbl_html/accessible-urls/accessible-urls.txt"。
+    """
+    return UPGRADE_SKIP + [pat for d in UPGRADE_SKIP_DIRS for pat in (d, d + "/*")]
 
 # 首装包（full）：把本仓库 templates/ 整棵覆盖到卡根（目录结构就是卡上的路径）
 TPL = "templates"
@@ -138,14 +165,16 @@ ICONS = [
 ]
 FULL_REQUIRED_FILES = REQUIRED_FILES + [
     "bootloader/hekate_ipl.ini",
-    "bootloader/res/icon_payload.bmp",
     "bootloader/res/icon_switch.bmp",
     "exosphere.ini",
     "atmosphere/config/stratosphere.ini",
     "atmosphere/config/system_settings.ini",
     "atmosphere/config/override_config.ini",
 ] + ICONS
-EXPECT_PACKAGE3_SIZE = 8 * 1024 * 1024
+# package3 每次发版大小都会变几千字节，所以只做区间判断，不认死一个值：
+# 低于下限说明包被截断/抓错了文件，高于上限说明抓到的根本不是 package3（历史上一直在 7–9 MiB 附近）。
+PACKAGE3_MIN_SIZE = 6 * 1024 * 1024
+PACKAGE3_MAX_SIZE = 12 * 1024 * 1024
 # 打 zip 时需要保留的空目录
 EMPTY_DIRS = [
     "atmosphere/config",
@@ -258,43 +287,36 @@ def rel_hos(rel: dict):
 # ---------------------------------------------------------------------- resolve
 
 def pick_hekate() -> dict:
+    """只取版本号与支持的 HOS —— 实际用的是 easyworld 汉化 zip，官方包不下载。"""
     rels = [r for r in stable_releases(HEKATE_REPO) if RE_HEKATE_TAG.match(r["tag_name"])]
     if not rels:
         die("CTCaer/hekate 没有找到稳定版本")
     rel = rels[0]
-    body = rel.get("body") or ""
-    m = RE_HOS_HEKATE.search(body)
+    m = RE_HOS_HEKATE.search(rel.get("body") or "")
     if not m:
         die(f"hekate {rel['tag_name']} 的说明里抓不到 'Latest HOS supported'")
-    zips = [a for a in rel["assets"] if a["name"].lower().endswith(".zip")
-            and a["name"].startswith("hekate_ctcaer_")]
-    official = next((a for a in zips if "_Nyx_" in a["name"]), None)
-    if not official:
-        die(f"hekate {rel['tag_name']} 找不到 Nyx zip 资产")
     return {
         "tag": rel["tag_name"],
         "version": RE_HEKATE_TAG.match(rel["tag_name"]).group(1),
         "hos": m.group(1),
-        "official": dict(official, repo_full_name=HEKATE_REPO, tag_name=rel["tag_name"]),
     }
 
 
-def pick_i18n(tag: str) -> dict:
-    """easyworld 用与上游完全相同的 tag。"""
+def pick_i18n(tag: str):
+    """easyworld 用与上游完全相同的 tag；只认简体中文包（_sc.zip）。
+
+    拿不到就返回 None —— 调用方直接跳过本轮，**不**拿官方英文包顶替。
+    """
     want = tag.lstrip("v")
     for rel in stable_releases(HEKATE_I18N_REPO):
         if rel["tag_name"].lstrip("v") != want:
             continue
-        out = {}
-        for suffix in ("sc", "tc"):
-            hit = next((a for a in rel["assets"]
-                        if a["name"].lower().endswith(f"_{suffix}.zip")), None)
-            if hit:
-                out[suffix] = dict(hit, repo_full_name=HEKATE_I18N_REPO)
-        if out:
-            return {"tag": rel["tag_name"], "assets": out}
-        return {}
-    return {}
+        hit = next((a for a in rel["assets"] if a["name"].lower().endswith("_sc.zip")), None)
+        if not hit:
+            return None
+        return {"tag": rel["tag_name"],
+                "asset": dict(hit, repo_full_name=HEKATE_I18N_REPO, tag_name=rel["tag_name"])}
+    return None
 
 
 def pick_atmo(hos: str) -> dict:
@@ -393,11 +415,8 @@ def release_exists(tag: str):
 
 
 def plan_jobs(plan: dict) -> list:
-    """plan 里所有 (variant, flavour, mode) 组合及其 tag。"""
-    return [
-        {"variant": v, "flavour": f, "mode": m, "tag": tag_for(plan, v, f, m)}
-        for v in plan["variants"] for f in plan["flavours"] for m in plan["modes"]
-    ]
+    """plan 里每个 flavour 一个 job —— 一个 flavour 对应一个 release（两个包）。"""
+    return [{"flavour": f, "tag": tag_for(plan, f)} for f in plan["flavours"]]
 
 
 def filter_existing(jobs: list, force: bool = False):
@@ -427,28 +446,12 @@ def cmd_resolve(args) -> None:
         emit_skip(args, f"找不到支持 HOS {hk['hos']} 的 Atmosphère（hekate 已更新，Atmosphère 还没跟上）")
         return
     i18n = pick_i18n(hk["tag"])
-
-    requested = [v.strip().lower() for v in args.variants.split(",") if v.strip()]
-    variants, hekate_assets = [], {}
-    for v in requested:
-        if v == "en":
-            hekate_assets["en"] = asset_entry(hk["official"], hk["official"])
-            variants.append("en")
-        elif v in ("sc", "tc"):
-            if v in i18n.get("assets", {}):
-                src = i18n["assets"][v]
-                hekate_assets[v] = asset_entry({"repo_full_name": HEKATE_I18N_REPO,
-                                                "tag_name": i18n["tag"]}, src)
-                variants.append(v)
-            else:
-                warn(f"easyworld {hk['tag']} 暂无 {v} 中文包，跳过该变体")
-        else:
-            warn(f"未知变体 {v}，忽略")
-
-    if not variants:
-        # 只做汉化包，所以不拿英文包顶替：汉化晚一天就等一天，别悄悄发个英文包
-        emit_skip(args, f"easyworld 还没有 {hk['tag']} 的汉化包（上游 {hk['tag']} 已发布）")
+    if not i18n:
+        # 只做简体中文：easyworld 还没跟上就等下一轮，绝不拿官方英文包顶替
+        emit_skip(args, f"easyworld 还没有 {hk['tag']} 的简体汉化包（上游 {hk['tag']} 已发布）")
         return
+    hekate_asset = asset_entry({"repo_full_name": HEKATE_I18N_REPO, "tag_name": i18n["tag"]},
+                               i18n["asset"])
 
     flavours = []
     for f in (x.strip().lower() for x in args.flavours.split(",") if x.strip()):
@@ -479,8 +482,8 @@ def cmd_resolve(args) -> None:
             "tag": hk["tag"],
             "version": hk["version"],
             "hos": hk["hos"],
-            "i18n_tag": i18n.get("tag"),
-            "assets": hekate_assets,
+            "i18n_tag": i18n["tag"],
+            "assets": {"sc": hekate_asset},
         },
         "atmosphere": {
             "repo": ATMO_REPO,
@@ -491,7 +494,7 @@ def cmd_resolve(args) -> None:
             "assets": {f: atmo["assets"][f] for f in flavours},
             "fusee": atmo["fusee"],
         },
-        "variants": variants,
+        "variant": VARIANT,
         "flavours": flavours,
         "modes": modes,
         # 附带的 payload 工具（各仓库最新稳定版），build 时落到 bootloader/payloads/
@@ -501,16 +504,11 @@ def cmd_resolve(args) -> None:
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(plan, fh, ensure_ascii=False, indent=2)
 
-    info(f"hekate      {plan['hekate']['tag']}  (HOS {plan['hekate']['hos']})")
-    info(f"atmosphere  {plan['atmosphere']['tag']}  (HOS {plan['atmosphere']['hos']})")
-    for f in flavours:
-        a = plan["atmosphere"]["assets"][f]
-        info(f"  {f:<8} build {a['commit']}  app {a['app']}  {a['size']} B")
-    info(f"变体        {', '.join(variants)}  ×  {', '.join(flavours)}  ×  {', '.join(modes)}")
-    for p in payload_tools:
-        info(f"payload     {p['name']:<28} {p['repo']}@{p['tag']}  {p['asset']['name']}")
+    info(f"hekate {plan['hekate']['tag']} (HOS {plan['hekate']['hos']})  "
+         f"atmosphere {plan['atmosphere']['tag']} (HOS {plan['atmosphere']['hos']})")
+    info(f"{' × '.join(flavours)} → {' + '.join(modes)}，payload 工具 {len(payload_tools)} 个")
 
-    # ---- 预检：把每个 (variant, flavour, mode) 的 tag 算出来，看 release 是否已存在
+    # ---- 预检：把每个 flavour 的 tag 算出来，看 release 是否已存在
     jobs = plan_jobs(plan)
     force = args.force or os.environ.get("FORCE", "").lower() == "true"
     pending, unknown = filter_existing(jobs, force)
@@ -531,14 +529,13 @@ def cmd_resolve(args) -> None:
         plan["jobs"] = pending
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(plan, fh, ensure_ascii=False, indent=2)
-        info(f"预检裁掉 {len(jobs) - len(pending)} 个已存在的组合，本轮只构建 {len(pending)} 个")
+        info(f"预检裁掉 {len(jobs) - len(pending)} 个已存在的组合")
 
     lines = [
         "found=true",
         f"count={len(pending)}",
-        "jobs=" + json.dumps([{k: j[k] for k in ("variant", "flavour", "mode")} for j in pending],
+        "jobs=" + json.dumps([{"flavour": j["flavour"]} for j in pending],
                              separators=(",", ":")),
-        f"variants={json.dumps(variants, separators=(',', ':'))}",
         f"flavours={json.dumps(flavours, separators=(',', ':'))}",
         f"modes={json.dumps(modes, separators=(',', ':'))}",
         "plan=" + json.dumps(plan, ensure_ascii=False, separators=(",", ":")),
@@ -558,8 +555,8 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def wanted_assets(plan: dict, variant: str, flavour: str) -> list:
-    items = [plan["hekate"]["assets"][variant], plan["atmosphere"]["assets"][flavour],
+def wanted_assets(plan: dict, flavour: str) -> list:
+    items = [plan["hekate"]["assets"][VARIANT], plan["atmosphere"]["assets"][flavour],
              plan["atmosphere"]["fusee"]]
     items += [p["asset"] for p in plan.get("payloads", [])]
     return items
@@ -567,7 +564,7 @@ def wanted_assets(plan: dict, variant: str, flavour: str) -> list:
 
 def cmd_checksum(args) -> None:
     plan = json.load(open(args.plan, encoding="utf-8"))
-    for item in wanted_assets(plan, args.variant, args.flavour):
+    for item in wanted_assets(plan, args.flavour):
         path = os.path.join(args.dir, item["name"])
         if not os.path.isfile(path):
             die(f"缺少资产 {path}")
@@ -613,7 +610,7 @@ def cmd_fetch(args) -> None:
     """用 gh 拉取资产；没有 gh（或 gh 失败）时回退资产 API。"""
     plan = json.load(open(args.plan, encoding="utf-8"))
     os.makedirs(args.dir, exist_ok=True)
-    for item in wanted_assets(plan, args.variant, args.flavour):
+    for item in wanted_assets(plan, args.flavour):
         dest = os.path.join(args.dir, item["name"])
         if os.path.isfile(dest) and os.path.getsize(dest) == item["size"]:
             info(f"已存在 {item['name']}")
@@ -712,30 +709,33 @@ def check_payload_magic(path: str, label: str) -> bool:
     return False
 
 
-def tag_for(plan: dict, variant: str, flavour: str, mode: str = "overlay") -> str:
+def tag_for(plan: dict, flavour: str) -> str:
+    """一个 flavour 一个 tag：两个包挂在同一个 release 下，靠 zip 名区分。
+
+    只有简体中文，所以 tag 里不再带语言段（hk6.5.6-atm1.12.3-0dc720d5-hos23.6.0-hbmenu）。
+    """
     at = plan["atmosphere"]["assets"][flavour]
-    # 末段是布局标识：首装包与覆盖升级包文件集不同，不能共用一个 tag
-    suffix = "full" if mode == "full" else "upgrade"
-    return "hk{}-atm{}-{}-hos{}-{}-{}-{}".format(
+    return "hk{}-atm{}-{}-hos{}-{}".format(
         plan["hekate"]["version"],
         plan["atmosphere"]["version"],
         at["commit"],
         plan["hekate"]["hos"],
-        variant,
         flavour,
-        suffix,
     )
 
 
-def verify(sd: str, variant: str, flavour: str, mode: str) -> None:
+def verify(sd: str, flavour: str, mode: str) -> None:
     problems = []
     required = FULL_REQUIRED_FILES if mode == "full" else REQUIRED_FILES
     for rel in required:
         if not os.path.isfile(os.path.join(sd, rel)):
             problems.append(f"缺文件 {rel}")
     p3 = os.path.join(sd, "atmosphere/package3")
-    if os.path.isfile(p3) and os.path.getsize(p3) != EXPECT_PACKAGE3_SIZE:
-        problems.append(f"package3 大小异常 {os.path.getsize(p3)}（应为 {EXPECT_PACKAGE3_SIZE}）")
+    if os.path.isfile(p3):
+        p3_size = os.path.getsize(p3)
+        if not PACKAGE3_MIN_SIZE <= p3_size <= PACKAGE3_MAX_SIZE:
+            problems.append(f"package3 大小异常 {p3_size}"
+                            f"（应在 {PACKAGE3_MIN_SIZE}–{PACKAGE3_MAX_SIZE} 之间）")
 
     # 不该出现的文件出现了，就等于会覆盖用户配置（overlay）/ 应被移位的原件没移干净（full）
     present = []
@@ -743,25 +743,32 @@ def verify(sd: str, variant: str, flavour: str, mode: str) -> None:
         rel_base = os.path.relpath(base, sd).replace(os.sep, "/")
         rel_base = "" if rel_base == "." else rel_base + "/"
         present.extend(rel_base + f for f in files)
-    forbidden = MOVE_ONLY if mode == "full" else UPGRADE_SKIP
+    forbidden = (MOVE_ONLY if mode == "full" else UPGRADE_SKIP) + ALWAYS_SKIP
     for pat in forbidden:
         hits = sorted(n for n in present if fnmatch.fnmatch(n, pat))
         if hits:
             problems.append(f"包内不该包含 {pat}：{', '.join(hits)}")
 
-    # flavour 自检：sphaira 包里根目录的 hbmenu.nro 其实是 sphaira，真 hbmenu 被放进 switch/
+    # 覆盖升级包不该重建这些目录（连空壳都不要）：skip 规则漏一条就在这里兜住
+    if mode != "full":
+        for d in UPGRADE_SKIP_DIRS:
+            if os.path.isdir(os.path.join(sd, d)):
+                problems.append(f"包内不该包含目录 {d}/")
+
+    # flavour 自检：sphaira 包把根目录的 hbmenu.nro 换成了 sphaira，真 hbmenu 在 switch/。
+    # 覆盖升级包不打包 switch/，所以这条只在首装包（full）上成立。
     root_hb = os.path.join(sd, "hbmenu.nro")
     if not os.path.isfile(root_hb):
         problems.append("缺根目录 hbmenu.nro")
-    if flavour == "sphaira":
+    if flavour == "sphaira" and mode == "full":
         sw_hb = os.path.join(sd, "switch/hbmenu.nro")
         if not os.path.isfile(sw_hb):
-            problems.append("sphaira 变体缺 switch/hbmenu.nro（真正的 hbmenu）")
+            problems.append("sphaira 首装包缺 switch/hbmenu.nro（真正的 hbmenu）")
         elif os.path.isfile(root_hb) and os.path.getsize(root_hb) <= os.path.getsize(sw_hb):
-            problems.append("sphaira 变体根目录 hbmenu.nro 未见替换（应大于 switch/hbmenu.nro）")
+            problems.append("sphaira 首装包根目录 hbmenu.nro 未见替换（应大于 switch/hbmenu.nro）")
     if problems:
         die("自检失败:\n  - " + "\n  - ".join(problems))
-    info(f"自检通过（{mode} / {variant} / {flavour}）：{len(present)} 个文件")
+    info(f"自检通过（{mode} / {flavour}）：{len(present)} 个文件")
 
 
 def copy_tree(src: str, dst: str) -> None:
@@ -799,21 +806,18 @@ def make_zip(sd: str, out_zip: str) -> None:
                     zf.writestr(zi, fh.read())
 
 
-def cmd_build(args) -> None:
-    plan = json.load(open(args.plan, encoding="utf-8"))
-    variant = args.variant
-    flavour = args.flavour
-    hk = plan["hekate"]["assets"][variant]
+def build_one(plan: dict, flavour: str, mode: str, dl: str, dist: str) -> dict:
+    """构建单个包（overlay / full）到 dist/，返回 meta；临时目录用完即删。"""
+    hk = plan["hekate"]["assets"][VARIANT]
     at = plan["atmosphere"]["assets"][flavour]
 
     work = tempfile.mkdtemp(prefix="sdpack-")
     sd = os.path.join(work, "sd")
     os.makedirs(sd)
 
-    hk_zip = os.path.join(args.dl, hk["name"])
-    at_zip = os.path.join(args.dl, at["name"])
-    mode = args.mode
-    skip = UPGRADE_SKIP if mode == "overlay" else MOVE_ONLY
+    hk_zip = os.path.join(dl, hk["name"])
+    at_zip = os.path.join(dl, at["name"])
+    skip = overlay_skip(flavour) if mode == "overlay" else MOVE_ONLY + ALWAYS_SKIP
     extract(hk_zip, sd, skip)                  # 先 hekate
     extract(at_zip, sd, skip)                  # 再 Atmosphère
 
@@ -837,7 +841,6 @@ def cmd_build(args) -> None:
         if not cands:
             die(f"hekate 包里找不到 hekate_ctcaer_*.bin：{hk_zip}")
         extract_member(hk_zip, cands[0], payload_bin)
-        info(f"payload.bin 取自 {cands[0]}")
 
     # 3) 首装包：把 templates/ 整棵覆盖上去（目录结构 = 卡上的实际路径）
     if mode == "full":
@@ -852,88 +855,135 @@ def cmd_build(args) -> None:
     os.makedirs(pdir, exist_ok=True)
     kept_payloads = []
     for item in plan.get("payloads", []):
-        src = os.path.join(args.dl, item["asset"]["name"])
+        src = os.path.join(dl, item["asset"]["name"])
         if not os.path.isfile(src):
             die(f"缺少 payload 资产 {src}（plan 里要求 {item['name']}，先跑 fetch）")
         dest = os.path.join(pdir, item["name"])
         if item.get("member") and is_zip_file(src):
-            member = extract_named_member(src, item["member"], dest)
-            if member is None:
+            if extract_named_member(src, item["member"], dest) is None:
                 continue                      # 工具缺失只跳过，不拖垮整包
-            info(f"payload {item['name']:<28} <- {item['asset']['name']} :: {member}")
         else:
             if item.get("member"):
                 # member 配了但资产本身不是 zip：说明上游改了发布形式，直接当裸 payload 用
                 warn(f"{item['name']}：{item['asset']['name']} 不是 zip，忽略 member 配置")
             shutil.copy2(src, dest)
-            info(f"payload {item['name']:<28} <- {item['asset']['name']}")
         if check_payload_magic(dest, item["name"]):
             kept_payloads.append(item)
 
-    # 4) 补齐空目录
-    for rel in EMPTY_DIRS:
-        os.makedirs(os.path.join(sd, rel), exist_ok=True)
+    # 4) 补齐空目录（只给首装包；覆盖升级包不进这些目录，见 UPGRADE_SKIP_DIRS）
+    if mode == "full":
+        for rel in EMPTY_DIRS:
+            os.makedirs(os.path.join(sd, rel), exist_ok=True)
 
-    verify(sd, variant, flavour, mode)
+    verify(sd, flavour, mode)
 
-    os.makedirs(args.dist, exist_ok=True)
-    tag = tag_for(plan, variant, flavour, mode)
-    zip_name = tag + ".zip"
-    zip_path = os.path.join(args.dist, zip_name)
+    os.makedirs(dist, exist_ok=True)
+    tag = tag_for(plan, flavour)
+    suffix = "full" if mode == "full" else "upgrade"
+    zip_name = f"{tag}-{suffix}.zip"
+    zip_path = os.path.join(dist, zip_name)
     make_zip(sd, zip_path)
     digest = sha256_file(zip_path)
+    size = os.path.getsize(zip_path)
+    shutil.rmtree(work, ignore_errors=True)
+    return {"mode": mode, "zip": zip_name, "sha256": digest, "size": size,
+            "payloads": [p["name"] for p in kept_payloads]}
 
-    variants_cn = {"sc": "简体中文", "tc": "繁体中文", "en": "英文（官方）"}
-    prefix = "首装整合包" if mode == "full" else "覆盖升级包"
-    title = (f"{prefix} hekate {plan['hekate']['version']} + "
-             f"Atmosphère {plan['atmosphere']['version']} · HOS {plan['hekate']['hos']} · "
-             f"{variants_cn.get(variant, variant)} · {flavour} {at['app']}")
-    tmpl = NOTES_FULL_TMPL if mode == "full" else NOTES_TMPL
-    notes = tmpl.format(
-        hk_tag=plan["hekate"]["tag"], hk_ver=plan["hekate"]["version"],
-        hk_hos=plan["hekate"]["hos"], hk_variant=variant,
-        at_tag=plan["atmosphere"]["tag"], at_ver=plan["atmosphere"]["version"],
-        at_commit=at["commit"], at_app=at["app"], flavour=flavour,
-        zip_name=zip_name, digest=digest,
-        size_mb=f"{os.path.getsize(zip_path) / 1048576:.1f}",
-    )
+
+MODE_CN = {"overlay": "覆盖升级", "full": "首装（空卡）"}
+
+
+def render_notes(plan: dict, flavour: str, metas: list) -> str:
+    at = plan["atmosphere"]["assets"][flavour]
+    rows = "\n".join(
+        f"| `{m['zip']}` | {MODE_CN[m['mode']]} | {m['size'] / 1048576:.1f} MB | `{m['sha256']}` |"
+        for m in metas)
+    tail = ""
     if flavour == "sphaira":
-        notes += NOTES_SPHAIRA
-    if kept_payloads:
-        notes += render_payload_notes(kept_payloads)
-    with open(os.path.join(args.dist, "notes.md"), "w", encoding="utf-8") as fh:
-        fh.write(notes)
-    with open(os.path.join(args.dist, "SHA256SUMS"), "w", encoding="utf-8") as fh:
-        fh.write(f"{digest}  {zip_name}\n")
-    meta = {"tag": tag, "title": title, "mode": mode, "zip": zip_name, "sha256": digest,
-            "size": os.path.getsize(zip_path)}
-    with open(os.path.join(args.dist, "meta.json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=2)
+        tail += "- sphaira 变体：根目录 `hbmenu.nro` 是 sphaira（上游打包方式），覆盖包不带 `switch/`\n"
+    payloads = metas[0]["payloads"] if metas else []
+    if payloads:
+        tail += "- `bootloader/payloads/` 附带：" + "、".join(f"`{n}`" for n in payloads) + "\n"
+    return f"""## 组件
 
-    info(f"完成 {zip_path}  {digest}")
+| 组件 | 版本 |
+| --- | --- |
+| hekate / Nyx | `{plan['hekate']['tag']}`（简体中文） |
+| Atmosphère+ | `{plan['atmosphere']['tag']}` · `{at['commit']}` |
+| 自制菜单 | `{flavour}` {at['app']} |
+
+## 下载
+
+| 文件 | 用法 | 大小 | SHA256 |
+| --- | --- | --- | --- |
+{rows}
+
+- **覆盖升级**：备份卡上 `atmosphere/`、`bootloader/` 后，解压覆盖到根目录。包内不含 `hekate_ipl.ini`、
+  `switch/`、`bootloader/{{ini,res}}/`、`atmosphere/*/`，不会冲掉你自己的配置与自制程序。
+- **首装**：TF 卡格 FAT32（32 GB 以上建议 64 KB 簇）或 exFAT，全部解压到根目录，进 hekate 选「真实系统」。
+
+## 注意
+
+- 不含 sys-patch / exefs_patches：补丁已编进 loader 与 mesosphere
+- `bootloader/sys/emummc.kipm` 与 HOS 绑定，换 HOS 连包一起换
+- 硬破读根目录 `payload.bin`；软破 RCM 注入同一个文件
+{tail}"""
+
+
+def cmd_build(args) -> None:
+    plan = json.load(open(args.plan, encoding="utf-8"))
+    flavour = args.flavour
+    modes = [m.strip() for m in (args.modes or ",".join(plan["modes"])).split(",") if m.strip()]
+    bad = [m for m in modes if m not in ("overlay", "full")]
+    if not modes:
+        die("没有任何要构建的 mode（plan.json 的 modes 为空，且没传 --modes）")
+    if bad:
+        die(f"未知 mode：{','.join(bad)}（只支持 overlay / full）")
+
+    metas = [build_one(plan, flavour, m, args.dl, args.dist) for m in modes]
+    tag = tag_for(plan, flavour)
+    at = plan["atmosphere"]["assets"][flavour]
+    title = (f"hekate {plan['hekate']['version']} + Atmosphère {plan['atmosphere']['version']}"
+             f" · HOS {plan['hekate']['hos']} · {flavour} {at['app']}")
+
+    with open(os.path.join(args.dist, "notes.md"), "w", encoding="utf-8") as fh:
+        fh.write(render_notes(plan, flavour, metas))
+    with open(os.path.join(args.dist, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+        fh.write("".join(f"{m['sha256']}  {m['zip']}\n" for m in metas))
+    with open(os.path.join(args.dist, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump({"tag": tag, "title": title, "packages": metas}, fh, ensure_ascii=False, indent=2)
+
+    info(f"{tag}  " + "  ".join(f"{m['zip']} {m['size'] / 1048576:.1f} MB" for m in metas))
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"tag={tag}\ntitle={title}\nzip={zip_name}\nsha256={digest}\n")
-    shutil.rmtree(work, ignore_errors=True)
+            fh.write(f"tag={tag}\ntitle={title}\n"
+                     f"zips={','.join(m['zip'] for m in metas)}\n")
 
 
 def cmd_show(args) -> None:
     plan = json.load(open(args.plan, encoding="utf-8"))
-    print(tag_for(plan, args.variant, args.flavour, args.mode))
+    print(tag_for(plan, args.flavour))
 
 
 # ----------------------------------------------------------------------- prune
 
 def series_key(tag: str) -> str:
-    """tag 末三段是 variant-flavour-mode，把它当初"系列"键：hk6.5.6-atm…-sc-hbmenu-full → sc-hbmenu-full"""
-    parts = tag.rsplit("-", 3)
-    return "-".join(parts[-3:]) if len(parts) == 4 else tag
+    """"系列"键就是 flavour（只有简体中文，变体段是常量）：hk6.5.6-atm…-sc-hbmenu → hbmenu。
+
+    旧版 tag 末尾还带 -upgrade/-full（两个包各一个 release），先剥掉再取，
+    让新旧 tag 落进同一组，免得只有旧 release 残留时永远删不掉。
+    """
+    for suffix in ("-upgrade", "-full"):
+        if tag.endswith(suffix):
+            tag = tag[: -len(suffix)]
+            break
+    return tag.rsplit("-", 1)[-1]
 
 
 def select_victims(releases: list, keep: int = 1, group_by: str = "series") -> list:
     """从 gh release list 的结果里挑出要删的（纯函数，方便脱网测）。
 
-    group_by=series：每个 variant-flavour-mode 系列各保留最新 keep 个（默认：升级包 1 个 + 首装包 1 个）
+    group_by=series：每个 flavour 各保留最新 keep 个（默认：hbmenu 就 1 个 release，含两个包）
     group_by=all   ：全局只保留最新 keep 个
     """
     groups: dict = {}
@@ -980,150 +1030,23 @@ def cmd_prune(args) -> None:
 
 
 # -------------------------------------------------------------------- templates
-
-def render_payload_notes(items: list) -> str:
-    rows = "\n".join(
-        f"| `{p['name']}` | `{p['tag']}` | {p['repo']} · `{p['asset']['name']}` |"
-        for p in items)
-    return ("\n## 附带的 payload 工具\n\n"
-            "| 文件（`bootloader/payloads/`） | 上游版本 | 来源 |\n"
-            "| --- | --- | --- |\n"
-            f"{rows}\n\n"
-            "版本在 `resolve` 阶段按各仓库最新稳定 Release 固定（随本包发布，不手工维护）。\n"
-            "进 hekate 后在 `Payloads` 菜单里可直接运行；想让它出现在启动菜单里，"
-            "需要在 `hekate_ipl.ini` 自己加 `payload=bootloader/payloads/<文件>` 条目。\n")
-
-
-NOTES_TMPL = """## 组件
-
-| 组件 | 版本 | 说明 |
-| --- | --- | --- |
-| hekate / Nyx | `{hk_tag}`（{hk_variant}） | 支持 HOS {hk_hos}，二进制已改名为根目录 `payload.bin` |
-| Atmosphère+ | `{at_tag}` · `{at_commit}` | 支持 HOS {hk_hos}，补丁内嵌于 loader / mesosphere |
-| 自制菜单 | `{flavour}` {at_app} | 由 Atmosphère 包提供 |
-
-## 这是覆盖升级包
-
-解压后把内容覆盖到 SD 卡根目录即可。包内**不含**下列文件，所以不会覆盖你现有的配置：
-
-| 不包含 | 原因 |
-| --- | --- |
-| `bootloader/hekate_ipl.ini` | 你自己的启动项配置 |
-| `atmosphere/config_templates/*.ini` | 你自己的配置模板 |
-| `bootloader/res/icon_payload.bmp`、`icon_switch.bmp` | 你自己换的图标 |
-| `switch/{{daybreak,haze,reboot_to_payload}}.nro` | 卡上已有的自制程序 |
-| `VERSIONS.txt`、`COMPAT.md` | 不往卡上写说明文件 |
-| 根目录 `fusee.bin` | 内容相同，已挪到 `bootloader/payloads/fusee.bin`，根目录不留 |
-
-前提：卡上必须已有可用的 `bootloader/hekate_ipl.ini`，否则进 hekate 后一个启动项都没有。
-`hekate_ctcaer_*.bin` 不再以原名保留，统一改名为根目录 `payload.bin`；
-`fusee.bin` 只在 `bootloader/payloads/` 下有一份（`payload=` 启动项从这里读）。
-
-## 下载
-
-- `{zip_name}`（{size_mb} MB）
-- SHA256 `{digest}`
-- 版本对应表：`COMPAT.md` / `compat.json`（本 Release 附带，**不**写入 SD 卡）
-
-## 安装
-
-1. 先把卡上的 `atmosphere/`、`bootloader/` 备份一份
-2. 解压本包，把 `atmosphere/`、`bootloader/`、`switch/`、`payload.bin`、`hbmenu.nro` 覆盖到卡根目录
-3. 硬破：确认芯片引导读取根目录 `payload.bin`；软破：RCM 注入同一个 `payload.bin`
-4. 进 hekate 后选「真实系统」或「虚拟系统」（启动项名称按你的 ini 来）
-
-## 注意
-
-- 本包**不含** sys-patch / exefs_patches，也不应再加：该 Atmosphère 分支已把补丁编进 loader 与 mesosphere
-- `bootloader/sys/emummc.kipm` 与 HOS 版本绑定，换 HOS 必须连本包一起换
-- `bootloader/payloads/` 里是 `fusee.bin`，外加随包附带的工具（清单与版本见文末「附带的 payload 工具」），
-  不用自己再去各项目下载
-- 升级前请自行备份 SD 卡
-"""
-
-NOTES_SPHAIRA = """- **sphaira 变体**：根目录的 `hbmenu.nro` 实际是 sphaira，真正的 hbmenu 被放在 `switch/hbmenu.nro`。
-  这是上游的打包方式（"sphaira as hbmenu.nro"），不是本包改动；想回到原版 hbmenu 就用 `hbmenu` 变体。
-"""
-
-NOTES_FULL_TMPL = """## 组件
-
-| 组件 | 版本 | 说明 |
-| --- | --- | --- |
-| hekate / Nyx | `{hk_tag}`（{hk_variant}） | 支持 HOS {hk_hos}，二进制已改名为根目录 `payload.bin` |
-| Atmosphère+ | `{at_tag}` · `{at_commit}` | 支持 HOS {hk_hos}，补丁内嵌于 loader / mesosphere |
-| 自制菜单 | `{flavour}` {at_app} | 由 Atmosphère 包提供 |
-
-## 这是首装包（全新 TF 卡）
-
-解压到**空卡根目录**即可，不需要先有别的文件。相比覆盖升级包，多出这些：
-
-| 内容 | 作用 |
-| --- | --- |
-| `bootloader/hekate_ipl.ini` | 启动菜单，用现行的 `pkg3=` 引导；含「真实系统」/「虚拟系统」/「官方系统」/「Fusee 引导」四项 |
-| `exosphere.ini`（**卡根目录**） | `debugmode=1`、不抹 PRODINFO、loader 补丁全开。按官方文档它就在根目录，不在 `atmosphere/config/` |
-| `atmosphere/config/{{stratosphere,system_settings,override_config}}.ini` | 生效配置：关错误上报、开 dns.mitm 屏蔽、重启回 payload、金手指默认关；`nogc` 留空交给自动 |
-| `bootloader/res/icon_*.bmp` + `switch/*.nro` | Nyx 的默认图标、daybreak / haze / reboot_to_payload 三个自带程序 |
-| `bootloader/res/*.bmp`（4 个） | 四个启动项的专属图标（192×192 32bpp），由 `icon=` 键引用 |
-| `bootloader/bootlogo.bmp` | 720×1280 32bpp 启动 logo，`logopath=` 引用；也是全局默认 |
-| `bootloader/payloads/fusee.bin` | Atmosphère 的 fusee 载荷（`payload=` 启动项用） |
-
-`atmosphere/config_templates/` 里那份是上游模板，**只作参考、不生效**；要改配置改
-`atmosphere/config/` 里的（`exosphere.ini` 改根目录那份）。
-
-新卡没有 emuMMC，所以默认菜单里 **「真实系统」排在第一位**，进破解系统不用另配。
-以后自己做了 emuMMC，改成选「虚拟系统」那一项即可。
-
-## 下载
-
-- `{zip_name}`（{size_mb} MB）
-- SHA256 `{digest}`
-- 版本对应表：`COMPAT.md` / `compat.json`（本 Release 附带，**不**写入 SD 卡）
-
-## 安装
-
-1. TF 卡格成 FAT32（32 GB 以上建议 64 KB 簇）或 exFAT
-2. 解压本包，把**包内所有内容**放到卡根目录（`atmosphere/`、`bootloader/`、`switch/`、`payload.bin`、`hbmenu.nro` 都在根）
-3. 硬破：芯片引导读取根目录 `payload.bin`；软破：RCM 注入同一个 `payload.bin`
-4. 首次进 hekate → 选「真实系统」；进去后建议先做一次 emuMMC 再联网
-
-## 注意
-
-- 本包**不含** sys-patch / exefs_patches，也不应再加：该 Atmosphère 分支已把补丁编进 loader 与 mesosphere
-- `bootloader/sys/emummc.kipm` 与 HOS 版本绑定，换 HOS 必须连本包一起换
-- `exosphere.ini` 的 `debugmode=1` 不能关；`nogc` 不要写死，交给 `autonogc` 自动判断
-- 想开机直接进系统：把 `hekate_ipl.ini` 的 `autoboot=0` 改成 `1`（自动启动第 1 个启动项），
-  `bootwait` 保持 3 秒以上，方便按住 VOL- 进菜单
-"""
+# 说明文档统一由 render_notes() 现拼（一个 release 两个包）。
 
 
 # ------------------------------------------------------------------------ compat
 
 COMPAT_TITLE = """# hekate ↔ HOS ↔ Atmosphère 版本对应表
 
-> 由 `pack.py compat` 自动生成（{generated}）。
-> 配对的主键是 **HOS 版本**，不是各自的版本号：hekate 决定能否引导该 HOS，
+> 由 `pack.py compat` 自动生成（{generated}）。配对主键是 **HOS 版本**：hekate 决定能否引导该 HOS，
 > Atmosphère 决定该 HOS 上能否跑 CFW，`bootloader/sys/emummc.kipm` 与 HOS 绑定。
-> 升级系统前先查这张表：**错配的典型症状是 emuMMC 黑屏，不会给你任何报错。**
+> **错配的典型症状是 emuMMC 黑屏，不会给任何报错。**
 
-| HOS | hekate / Nyx | easyworld 汉化 | Atmosphère+ · build | 可出包 |
+| HOS | hekate / Nyx | easyworld 简中 | Atmosphère+ · build | 可出包 |
 | --- | --- | --- | --- | --- |
 {rows}
 
-图例：`✅` 三者齐全，可直接出包；`⚠️` 缺汉化，只能出英文包；`✗` 缺 Atmosphère 或 hekate，不出包。
-
-## 怎么用这张表
-
-1. 先看你机器上的 HOS（设置 → 主机 → 系统更新 里显示的版本号，或 Atmosphère 开机图标）
-2. 在表里找到该 HOS 那一行，取 `hekate` 与 `Atmosphère+` 的版本
-3. 若你已升级到表里没有的 HOS → 等下一轮构建，**不要**拿旧 hekate 硬配新 Atmosphère
-
-## 已知边界
-
-- easyworld 是人工汉化，比上游晚 0–2 天（本次 v6.5.6 晚 1 天），缺位时工作流自动回退英文包
-- 同一 Release 的资产可能被静默重传（1.12.3 就换过 build hash），所以 `build` 必须带资产短哈希
-- HOS 23.0.1 有两组 Atmosphère（1.12.1 / 1.12.0+v4），取较新的即可
-- 更老的 HOS（22.0 及以前）没有列：这个分支当时还没发布，不代表当时没有 Atmosphère
-- Atmosphère 老版本的标题只写 `- 22.1.0`，脚本有兜底正则；若上游改成别的写法，表里会显示 `?`
+只出简体中文：`✅` 可出包；`✗` 缺 hekate / Atmosphère / 汉化，不出包。
+easyworld 通常比上游晚几小时到两天，缺位就等下一轮（不拿英文包顶替）。
 """
 
 
@@ -1146,18 +1069,12 @@ def collect_hekate(pages: int) -> list:
 
 
 def collect_i18n(pages: int) -> dict:
+    """只认简体汉化包（_sc.zip），返回 {版本号: 发布信息}。"""
     out = {}
     for rel in stable_releases(HEKATE_I18N_REPO, pages):
-        flavours = set()
-        for a in rel["assets"]:
-            low = a["name"].lower()
-            for suffix in ("sc", "tc"):
-                if low.endswith(f"_{suffix}.zip"):
-                    flavours.add(suffix)
-        if flavours:
+        if any(a["name"].lower().endswith("_sc.zip") for a in rel["assets"]):
             out[rel["tag_name"].lstrip("v")] = {
                 "tag": rel["tag_name"],
-                "flavours": sorted(flavours),
                 "published_at": rel.get("published_at"),
             }
     return out
@@ -1205,9 +1122,8 @@ def build_compat(hk: list, i18n: dict, atm: list) -> list:
         item["atmosphere"].sort(key=lambda r: vkey(r["version"] or "0"), reverse=True)
         for h in item["hekate"]:
             h["i18n"] = i18n.get(h["version"])
-        item["packable"] = ("full" if item["hekate"] and item["atmosphere"]
-                            and any(h["i18n"] for h in item["hekate"])
-                            else "en" if item["hekate"] and item["atmosphere"] else "no")
+        item["packable"] = bool(item["hekate"] and item["atmosphere"]
+                                and any(h["i18n"] for h in item["hekate"]))
         rows.append(item)
 
     # 只保留该分支覆盖范围内的 HOS：有 Atmosphère 的行，以及 hekate 已先行支持、Atmosphère 还没跟上的更新 HOS。
@@ -1226,8 +1142,7 @@ def render_compat(rows: list, generated: str) -> str:
         hk_cell = "<br>".join(
             f"{h['version']}" + (f" / {h['nyx']}" if h["nyx"] else "")
             for h in item["hekate"]) or "—"
-        i18n_sets = [h["i18n"]["flavours"] for h in item["hekate"] if h["i18n"]]
-        i18n_cell = "·".join(sorted({x for fs in i18n_sets for x in fs})) or "—"
+        i18n_cell = "✅" if any(h["i18n"] for h in item["hekate"]) else "—"
         at_lines = []
         for a in item["atmosphere"]:
             by_commit: dict = {}
@@ -1236,12 +1151,7 @@ def render_compat(rows: list, generated: str) -> str:
             parts = [c if "hbmenu" in fl else c + "*" for c, fl in by_commit.items()]
             at_lines.append(f"{a['version'] or '?'}·" + " / ".join(parts))
         at_cell = "<br>".join(at_lines) or "—"
-        if item["packable"] in ("full", "en"):
-            flavours = sorted({f for a in item["atmosphere"] for f in a["flavours"]})
-            status = ("✅ sc/tc/en" if item["packable"] == "full" else "⚠️ 仅 en") \
-                + (" · " + " ".join(flavours) if flavours else "")
-        else:
-            status = "✗ 不出包"
+        status = "✅ 可出包" if item["packable"] else "✗ 不出包"
         lines.append(f"| {item['hos']} | {hk_cell} | {i18n_cell} | {at_cell} | {status} |")
     if any("*" in ln for ln in lines):
         lines.append("")
@@ -1270,10 +1180,7 @@ def cmd_compat(args) -> None:
     with open(args.md, "w", encoding="utf-8") as fh:
         fh.write(md)
 
-    info(f"对应表 {len(rows)} 行 -> {args.out} / {args.md}")
-    for item in rows:
-        info(f"  HOS {item['hos']:<8} hekate {','.join(h['version'] for h in item['hekate']) or '-':<10}"
-             f" atmo {','.join(a['version'] or '?' for a in item['atmosphere']) or '-':<14} {item['packable']}")
+    info(f"对应表 {len(rows)} 行（最新 HOS {rows[0]['hos']}）-> {args.out} / {args.md}")
 
 
 # ------------------------------------------------------------------------- main
@@ -1283,9 +1190,8 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("resolve", help="解析最新匹配版本并写出 plan.json")
-    p.add_argument("--variants", default="sc", help="逗号分隔：sc,tc,en（默认只做简体中文）")
     p.add_argument("--flavours", default="hbmenu",
-                   help="逗号分隔：hbmenu,sphaira（默认只出 hbmenu，sphaira 需要时手动指定）")
+                   help="逗号分隔：hbmenu,sphaira（默认只出 hbmenu）")
     p.add_argument("--modes", default="overlay",
                    help="逗号分隔：overlay（覆盖升级）/ full（首装包）；默认只出 overlay")
     p.add_argument("--force", action="store_true",
@@ -1302,24 +1208,21 @@ def main() -> None:
 
     p = sub.add_parser("fetch", help="用 gh 下载资产到目录")
     p.add_argument("--plan", default="plan.json")
-    p.add_argument("--variant", required=True)
     p.add_argument("--flavour", default="hbmenu")
     p.add_argument("--dir", required=True)
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("checksum", help="校验资产 sha256")
     p.add_argument("--plan", default="plan.json")
-    p.add_argument("--variant", required=True)
     p.add_argument("--flavour", default="hbmenu")
     p.add_argument("--dir", required=True)
     p.set_defaults(func=cmd_checksum)
 
-    p = sub.add_parser("build", help="合并、自检、打包")
+    p = sub.add_parser("build", help="合并、自检、打包（一个 flavour 出 overlay + full）")
     p.add_argument("--plan", default="plan.json")
-    p.add_argument("--variant", required=True)
     p.add_argument("--flavour", default="hbmenu")
-    p.add_argument("--mode", default="overlay", choices=["overlay", "full"],
-                   help="overlay=覆盖升级（默认）；full=首装包（带推荐配置与启动项）")
+    p.add_argument("--modes", default="",
+                   help="逗号分隔：overlay / full；默认取 plan.json 里的 modes")
     p.add_argument("--dl", required=True)
     p.add_argument("--dist", default="dist")
     p.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
@@ -1327,16 +1230,14 @@ def main() -> None:
 
     p = sub.add_parser("show", help="打印 release tag")
     p.add_argument("--plan", default="plan.json")
-    p.add_argument("--variant", required=True)
     p.add_argument("--flavour", default="hbmenu")
-    p.add_argument("--mode", default="overlay", choices=["overlay", "full"])
     p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("prune", help="清理旧 release（默认 dry-run，需 --apply 才真删）")
     p.add_argument("--repo", default="", help="owner/repo；默认取 GITHUB_REPOSITORY")
     p.add_argument("--keep", type=int, default=1, help="每组保留几个（默认 1）")
     p.add_argument("--group-by", default="series", choices=["series", "all"],
-                   help="series=按 variant-flavour-mode 分组各留 N 个；all=全局只留 N 个")
+                   help="series=按 flavour 分组各留 N 个；all=全局只留 N 个")
     p.add_argument("--limit", type=int, default=100, help="最多检查多少个 release")
     p.add_argument("--apply", action="store_true", help="真的删除（默认只打印）")
     p.set_defaults(func=cmd_prune)
