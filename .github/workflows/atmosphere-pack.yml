@@ -8,8 +8,8 @@ name: atmosphere-pack
 
 on:
   schedule:
-    # 北京时间（UTC+8）每周 2 次：周二、周四 04:25
-    - cron: '25 20 * * TUE,THU'   # UTC 20:25 = 次日 04:25 CST
+    # 每周2次：UTC 周一/周三 20:25 = 北京时间 周二/周四 04:25
+    - cron: '25 20 * * MON,WED' 
   workflow_dispatch:
     inputs:
       flavours:
